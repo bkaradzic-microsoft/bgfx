@@ -1,5 +1,5 @@
 $input a_position, a_normal
-$output v_normal, v_texcoord0, v_texcoord1, v_texcoord2
+$output v_normal, v_texcoord0, v_texcoord1, v_texcoord2, v_texcoord3, v_texcoord4
 
 /*
 * Copyright 2021 elven cache. All rights reserved.
@@ -7,6 +7,11 @@ $output v_normal, v_texcoord0, v_texcoord1, v_texcoord2
 */
 
 #include "../common/common.sh"
+
+// Unjittered current frame view projection, and previous frame model view projection, used for
+// motion vectors.
+uniform mat4 u_viewProjNoJitter;
+uniform mat4 u_prevModelViewProj;
 
 void main()
 {
@@ -31,4 +36,7 @@ void main()
 
 	v_texcoord1 = vec4(wsPos, 1.0);
 	v_texcoord2 = vec4(view, 1.0);
+
+	v_texcoord3 = mul(u_viewProjNoJitter,  vec4(wsPos, 1.0) );
+	v_texcoord4 = mul(u_prevModelViewProj, vec4(pos,   1.0) );
 }

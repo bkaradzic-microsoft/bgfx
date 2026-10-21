@@ -7,4 +7,6 @@ BGFX_DIR=../..
 RUNTIME_DIR=$(BGFX_DIR)/examples/runtime
 BUILD_DIR=../../.build
 
+ADDITIONAL_INCLUDES=-i fsr3/
+
 include $(BGFX_DIR)/scripts/shader.mk

@@ -1,4 +1,4 @@
-$input v_normal, v_texcoord0, v_texcoord1, v_texcoord2
+$input v_normal, v_texcoord0, v_texcoord1, v_texcoord2, v_texcoord3, v_texcoord4
 
 /*
 * Copyright 2021 elven cache. All rights reserved.
@@ -54,5 +54,11 @@ void main()
 
 	// leave color in linear space for better dof filter result
 
-	gl_FragColor = vec4(color, 1.0);
+	gl_FragData[0] = vec4(color, 1.0);
+
+	// Motion vector (previous - current) in NDC scaled to UV range. Y orientation is handled with
+	// motion vector scale on CPU side.
+	vec2 currNdc = v_texcoord3.xy / v_texcoord3.w;
+	vec2 prevNdc = v_texcoord4.xy / v_texcoord4.w;
+	gl_FragData[1] = vec4( (prevNdc - currNdc) * 0.5, 0.0, 0.0);
 }

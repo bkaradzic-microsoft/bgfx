@@ -4,6 +4,9 @@
  *
  * AMD FidelityFX Super Resolution 1.0 (FSR)
  * Based on https://github.com/GPUOpen-Effects/FidelityFX-FSR/blob/master/sample/
+ *
+ * AMD FidelityFX Super Resolution 3 (FSR3) temporal upscaler.
+ * Based on https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (v1.1.4, MIT license).
  */
 
 #include <common.h>
@@ -14,13 +17,24 @@
 #include <bx/os.h>
 
 #include "fsr.h"
+#include "fsr3.h"
 
 namespace
 {
 
-#define FRAMEBUFFER_RT_COLOR 0
-#define FRAMEBUFFER_RT_DEPTH 1
-#define FRAMEBUFFER_RENDER_TARGETS 2
+#define FRAMEBUFFER_RT_COLOR  0
+#define FRAMEBUFFER_RT_MOTION 1
+#define FRAMEBUFFER_RT_DEPTH  2
+#define FRAMEBUFFER_RENDER_TARGETS 3
+
+#define CAMERA_NEAR 0.01f
+#define CAMERA_FAR  100.0f
+
+enum Upscaler
+{
+	UpscalerFsr1 = 0,
+	UpscalerFsr3,
+};
 
 enum Meshes
 {
@@ -176,6 +190,8 @@ struct AppState
 
 	// Shader uniforms
 	ModelUniforms m_modelUniforms;
+	bgfx::UniformHandle u_viewProjNoJitter;
+	bgfx::UniformHandle u_prevModelViewProj;
 
 	// Uniforms to identify texture samplers
 	bgfx::UniformHandle s_albedo;
@@ -193,17 +209,23 @@ struct AppState
 	float m_lightRotation = 0.0f;
 	float m_fovY = 60.0f;
 	float m_animationTime = 0.0f;
+	float m_prevAnimationTime = 0.0f;
 
 	float m_view[16];
 	float m_proj[16];
+	float m_viewProj[16];
+	float m_prevViewProj[16];
 	int32_t m_size[2];
 
 	// UI parameters
 	bool m_renderNativeResolution = false;
 	bool m_animateScene = false;
 	int32_t m_antiAliasingSetting = 2;
+	int32_t m_upscaler = UpscalerFsr1;
 
 	Fsr m_fsr;
+	Fsr3 m_fsr3;
+	bool m_fsr3Reset = true;
 };
 
 struct RenderTarget
@@ -383,6 +405,12 @@ public:
 
 		// Create uniforms for screen passes and models
 		m_state.m_modelUniforms.init();
+		m_state.u_viewProjNoJitter  = bgfx::createUniform("u_viewProjNoJitter",  bgfx::UniformType::Mat4);
+		m_state.u_prevModelViewProj = bgfx::createUniform("u_prevModelViewProj", bgfx::UniformType::Mat4);
+
+		// Palette colors used to clear scene color (0), and motion vectors (1).
+		bgfx::setPaletteColor(0, UINT32_C(0x7fb8ffff) );
+		bgfx::setPaletteColor(1, UINT32_C(0x00000000) );
 
 		// Create texture sampler uniforms (used when we bind textures)
 		m_state.s_albedo = bgfx::createUniform("s_albedo", bgfx::UniformType::Sampler);
@@ -416,7 +444,8 @@ public:
 
 		// Init "prev" matrices, will be same for first frame
 		cameraGetViewMtx(m_state.m_view);
-		bx::mtxProj(m_state.m_proj, m_state.m_fovY, float(m_state.m_size[0]) / float(m_state.m_size[1]), 0.01f, 100.0f, bgfx::getCaps()->homogeneousDepth);
+		bx::mtxProj(m_state.m_proj, m_state.m_fovY, float(m_state.m_size[0]) / float(m_state.m_size[1]), CAMERA_NEAR, CAMERA_FAR, bgfx::getCaps()->homogeneousDepth);
+		bx::mtxMul(m_state.m_prevViewProj, m_state.m_view, m_state.m_proj);
 
 		const uint32_t magnifierSize = 32;
 		m_magnifierWidget.init(magnifierSize, magnifierSize);
@@ -425,6 +454,15 @@ public:
 		imguiCreate();
 
 		m_state.m_fsr.init(_width, _height);
+		m_state.m_fsr3.init(_width, _height);
+
+		if (m_state.m_fsr3.isSupported() )
+		{
+			// FSR3 requires non-MSAA color and sampleable depth.
+			m_state.m_upscaler = UpscalerFsr3;
+			m_state.m_antiAliasingSetting = 0;
+			resize();
+		}
 
 		m_frameTime.reset();
 	}
@@ -432,6 +470,7 @@ public:
 	int32_t shutdown() override
 	{
 		m_state.m_fsr.destroy();
+		m_state.m_fsr3.destroy();
 
 		for (uint32_t ii = 0; ii < BX_COUNTOF(s_meshPaths); ++ii)
 		{
@@ -446,6 +485,8 @@ public:
 		bgfx::destroy(m_state.m_copyLinearToGammaProgram);
 
 		m_state.m_modelUniforms.destroy();
+		bgfx::destroy(m_state.u_viewProjNoJitter);
+		bgfx::destroy(m_state.u_prevModelViewProj);
 
 		m_magnifierWidget.destroy();
 
@@ -516,10 +557,49 @@ public:
 					m_state.m_proj
 				, m_state.m_fovY
 				, float(m_state.m_size[0]) / float(m_state.m_size[1])
-				, 0.01f
-				, 100.0f
+				, CAMERA_NEAR
+				, CAMERA_FAR
 				, caps->homogeneousDepth
 				);
+
+			bx::mtxMul(m_state.m_viewProj, m_state.m_view, m_state.m_proj);
+
+			const bool useFsr3 = true
+				&& !m_state.m_renderNativeResolution
+				&& UpscalerFsr3 == m_state.m_upscaler
+				&& m_state.m_fsr3.isSupported()
+				;
+
+			uint32_t renderWidth  = uint32_t(m_state.m_size[0]);
+			uint32_t renderHeight = uint32_t(m_state.m_size[1]);
+
+			if (m_state.m_renderNativeResolution)
+			{
+			}
+			else if (useFsr3)
+			{
+				m_state.m_fsr3.getRenderResolution(renderWidth, renderHeight);
+			}
+			else
+			{
+				const float viewScale = 1.0f / m_state.m_fsr.m_config.m_superSamplingFactor;
+				renderWidth  = uint32_t(bx::ceil(m_state.m_size[0] * viewScale) );
+				renderHeight = uint32_t(bx::ceil(m_state.m_size[1] * viewScale) );
+			}
+
+			// FSR3 requires sub-pixel jitter applied to projection matrix. Jitter is in render
+			// resolution pixels, in OpenGL texture row 0 is bottom so Y direction is flipped.
+			float jitteredProj[16];
+			bx::memCopy(jitteredProj, m_state.m_proj, sizeof(jitteredProj) );
+
+			if (useFsr3)
+			{
+				float jitterX, jitterY;
+				m_state.m_fsr3.nextJitterOffset(jitterX, jitterY, renderWidth);
+
+				jitteredProj[8] += 2.0f * jitterX / float(renderWidth);
+				jitteredProj[9] += (caps->originBottomLeft ? 2.0f : -2.0f) * jitterY / float(renderHeight);
+			}
 
 			bgfx::ViewId view = 0;
 
@@ -537,18 +617,14 @@ public:
 			// Draw models into scene
 			{
 				bgfx::setViewName(view, "forward scene");
-				bgfx::setViewClear(view, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x7fb8ffff, 1.0f, 0);
+				bgfx::setViewClear(view, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 1.0f, 0, 0, 1);
 
-				const float viewScale = m_state.m_renderNativeResolution
-					? 1.0f
-					: 1.0f / m_state.m_fsr.m_config.m_superSamplingFactor
-					;
-				const uint16_t viewRectWidth  = uint16_t(bx::ceil(m_state.m_size[0] * viewScale) );
-				const uint16_t viewRectHeight = uint16_t(bx::ceil(m_state.m_size[1] * viewScale) );
+				const uint16_t viewRectWidth  = uint16_t(renderWidth);
+				const uint16_t viewRectHeight = uint16_t(renderHeight);
 				const uint16_t viewRectY      = uint16_t(caps->originBottomLeft ? m_state.m_size[1] - viewRectHeight : 0);
 
 				bgfx::setViewRect(view, 0, viewRectY, viewRectWidth, viewRectHeight);
-				bgfx::setViewTransform(view, m_state.m_view, m_state.m_proj);
+				bgfx::setViewTransform(view, m_state.m_view, jitteredProj);
 				bgfx::setViewFrameBuffer(view, m_state.m_frameBuffer);
 
 				bgfx::setState(0
@@ -564,7 +640,30 @@ public:
 			}
 
 			// optionally run FSR
-			if (!m_state.m_renderNativeResolution)
+			if (useFsr3)
+			{
+				Fsr3::DispatchDesc desc;
+				desc.m_color         = m_state.m_frameBufferTex[FRAMEBUFFER_RT_COLOR];
+				desc.m_depth         = m_state.m_frameBufferTex[FRAMEBUFFER_RT_DEPTH];
+				desc.m_motionVectors = m_state.m_frameBufferTex[FRAMEBUFFER_RT_MOTION];
+
+				// Motion vectors are written as NDC delta * 0.5, flip Y where texture row 0 is top.
+				desc.m_motionVectorScale[0] = 1.0f;
+				desc.m_motionVectorScale[1] = caps->originBottomLeft ? 1.0f : -1.0f;
+
+				desc.m_renderWidth  = renderWidth;
+				desc.m_renderHeight = renderHeight;
+				desc.m_deltaTime    = deltaTime;
+				desc.m_cameraNear   = CAMERA_NEAR;
+				desc.m_cameraFar    = CAMERA_FAR;
+				desc.m_cameraFovY   = bx::toRad(m_state.m_fovY);
+				desc.m_reset        = m_state.m_fsr3Reset;
+
+				view = m_state.m_fsr3.compute(view, desc);
+
+				m_state.m_fsr3Reset = false;
+			}
+			else if (!m_state.m_renderNativeResolution)
 			{
 				view = m_state.m_fsr.computeFsr(view, m_state.m_frameBufferTex[FRAMEBUFFER_RT_COLOR]);
 			}
@@ -573,7 +672,11 @@ public:
 			{
 				bgfx::TextureHandle srcTexture = m_state.m_frameBufferTex[FRAMEBUFFER_RT_COLOR];
 
-				if (!m_state.m_renderNativeResolution)
+				if (useFsr3)
+				{
+					srcTexture = m_state.m_fsr3.getResultTexture();
+				}
+				else if (!m_state.m_renderNativeResolution)
 				{
 					srcTexture = m_state.m_fsr.getResultTexture();
 				}
@@ -599,6 +702,9 @@ public:
 
 			++view;
 
+			bx::memCopy(m_state.m_prevViewProj, m_state.m_viewProj, sizeof(m_state.m_viewProj) );
+			m_state.m_prevAnimationTime = m_state.m_animationTime;
+
 			// Draw UI
 			imguiBeginFrame(m_state.m_mouseState.m_mx, m_state.m_mouseState.m_my, (m_state.m_mouseState.m_buttons[entry::MouseButton::Left] ? IMGUI_MBUT_LEFT : 0) | (m_state.m_mouseState.m_buttons[entry::MouseButton::Right] ? IMGUI_MBUT_RIGHT : 0) | (m_state.m_mouseState.m_buttons[entry::MouseButton::Middle] ? IMGUI_MBUT_MIDDLE : 0), m_state.m_mouseState.m_mz, uint16_t(m_state.m_width), uint16_t(m_state.m_height) );
 
@@ -614,12 +720,58 @@ public:
 			{
 				ImGui::Checkbox("Animate scene", &m_state.m_animateScene);
 
+				ImGui::BeginDisabled(!m_state.m_fsr3.isSupported() );
+
+				if (ImGui::Combo("Upscaler", &m_state.m_upscaler, "FSR1\0""FSR3\0""\0") )
+				{
+					if (UpscalerFsr3 == m_state.m_upscaler
+					&&  0 != m_state.m_antiAliasingSetting)
+					{
+						m_state.m_antiAliasingSetting = 0;
+						resize();
+					}
+
+					m_state.m_fsr3Reset = true;
+				}
+
+				if (ImGui::IsItemHovered() )
+				{
+					ImGui::BeginTooltip();
+					ImGui::Text("FSR1: spatial upscaler.");
+					ImGui::Text("FSR3: temporal upscaler (requires compute shader image read/write support).");
+					ImGui::EndTooltip();
+				}
+
+				ImGui::EndDisabled();
+
+				const bool fsr3 = UpscalerFsr3 == m_state.m_upscaler;
+
+				ImGui::BeginDisabled(fsr3 && !m_state.m_renderNativeResolution);
+
 				if (ImGui::Combo("Antialiasing", &m_state.m_antiAliasingSetting, "none\0""4x\0""16x\0""\0") )
 				{
 					resize();
 				}
 
-				ImGui::Checkbox("Render native resolution", &m_state.m_renderNativeResolution);
+				if (ImGui::IsItemHovered() )
+				{
+					ImGui::SetTooltip("FSR3 does temporal antialiasing, MSAA is not supported.");
+				}
+
+				ImGui::EndDisabled();
+
+				if (ImGui::Checkbox("Render native resolution", &m_state.m_renderNativeResolution) )
+				{
+					if (fsr3
+					&&  !m_state.m_renderNativeResolution
+					&&  0 != m_state.m_antiAliasingSetting)
+					{
+						m_state.m_antiAliasingSetting = 0;
+						resize();
+					}
+
+					m_state.m_fsr3Reset = true;
+				}
 
 				if (ImGui::IsItemHovered() )
 				{
@@ -628,7 +780,35 @@ public:
 
 				ImGui::Image(m_magnifierWidget.m_content.m_texture, ImVec2(itemSize.x * 0.94f, itemSize.x * 0.94f) );
 
-				if (!m_state.m_renderNativeResolution)
+				if (!m_state.m_renderNativeResolution
+				&&  fsr3)
+				{
+					int32_t qualityMode = m_state.m_fsr3.m_config.m_qualityMode;
+
+					if (ImGui::Combo("Quality", &qualityMode, "Native AA (1.0x)\0""Quality (1.5x)\0""Balanced (1.7x)\0""Performance (2.0x)\0""Ultra Performance (3.0x)\0""\0") )
+					{
+						m_state.m_fsr3.m_config.m_qualityMode = Fsr3::QualityMode::Enum(qualityMode);
+						m_state.m_fsr3Reset = true;
+					}
+
+					if (ImGui::IsItemHovered() )
+					{
+						ImGui::SetTooltip("Ratio between display and render resolution.");
+					}
+
+					ImGui::Checkbox("Apply RCAS sharpening", &m_state.m_fsr3.m_config.m_sharpening);
+
+					if (m_state.m_fsr3.m_config.m_sharpening)
+					{
+						ImGui::SliderFloat("Sharpness", &m_state.m_fsr3.m_config.m_sharpness, 0.0f, 1.0f);
+
+						if (ImGui::IsItemHovered() )
+						{
+							ImGui::SetTooltip("Higher value means sharper.");
+						}
+					}
+				}
+				else if (!m_state.m_renderNativeResolution)
 				{
 					ImGui::SliderFloat("Super sampling", &m_state.m_fsr.m_config.m_superSamplingFactor, 1.0f, 2.0f);
 
@@ -727,15 +907,21 @@ public:
 
 			for (int32_t xx = 0; xx < width; ++xx)
 			{
-				const float angle = m_state.m_animationTime + float(zz) * (bx::kPi2 / length) + float(xx) * (bx::kPiHalf / width);
+				const float phase = float(zz) * (bx::kPi2 / length) + float(xx) * (bx::kPiHalf / width);
 
 				const float posX = 2.0f * xx - width + 1.0f;
-				const float posY = bx::sin(angle);
+				const float posY = bx::sin(m_state.m_animationTime + phase);
 				const float posZ = 2.0f * zz - length + 1.0f;
+
+				const float prevPosY = bx::sin(m_state.m_prevAnimationTime + phase);
 
 				const float scale = s_meshScale[MeshHollowCube];
 				float mtx[16];
 				bx::mtxSRT(mtx, scale, scale, scale, 0.0f, 0.0f, 0.0f, posX, posY, posZ);
+
+				float prevMtx[16];
+				bx::mtxSRT(prevMtx, scale, scale, scale, 0.0f, 0.0f, 0.0f, posX, prevPosY, posZ);
+				setMotionVectorUniforms(prevMtx);
 
 				bgfx::setTexture(0, m_state.s_albedo, m_state.m_groundTexture);
 				bgfx::setTexture(1, m_state.s_normal, m_state.m_normalTexture);
@@ -754,6 +940,7 @@ public:
 			const float scale = length;
 			float mtx[16];
 			bx::mtxSRT(mtx, scale, scale, scale, 0.0f, 0.0f, 0.0f, 0.0f, -scale + posY, 0.0f);
+			setMotionVectorUniforms(mtx);
 
 			_uniforms.m_color[0] = 0.5f;
 			_uniforms.m_color[1] = 0.5f;
@@ -764,11 +951,22 @@ public:
 		}
 	}
 
+	void setMotionVectorUniforms(const float* _prevModel)
+	{
+		float prevModelViewProj[16];
+		bx::mtxMul(prevModelViewProj, _prevModel, m_state.m_prevViewProj);
+
+		bgfx::setUniform(m_state.u_viewProjNoJitter,  m_state.m_viewProj);
+		bgfx::setUniform(m_state.u_prevModelViewProj, prevModelViewProj);
+	}
+
 	void resize()
 	{
 		destroyFramebuffers();
 		createFramebuffers();
 		m_state.m_fsr.resize(m_state.m_width, m_state.m_height);
+		m_state.m_fsr3.resize(m_state.m_width, m_state.m_height);
+		m_state.m_fsr3Reset = true;
 	}
 
 	void createFramebuffers()
@@ -790,8 +988,11 @@ public:
 			| BGFX_SAMPLER_V_CLAMP
 			| msaa
 			;
+		// FSR3 samples depth, which is not possible with MSAA.
 		const uint64_t depthFlags = 0
-			| BGFX_TEXTURE_RT_WRITE_ONLY
+			| (BGFX_TEXTURE_NONE == msaa ? BGFX_TEXTURE_RT : BGFX_TEXTURE_RT_WRITE_ONLY)
+			| BGFX_SAMPLER_U_CLAMP
+			| BGFX_SAMPLER_V_CLAMP
 			| msaa
 			;
 
@@ -801,6 +1002,15 @@ public:
 			, false
 			, 1
 			, bgfx::TextureFormat::RGBA16F
+			, colorFlags
+			);
+
+		m_state.m_frameBufferTex[FRAMEBUFFER_RT_MOTION] = bgfx::createTexture2D(
+			  uint16_t(m_state.m_size[0])
+			, uint16_t(m_state.m_size[1])
+			, false
+			, 1
+			, bgfx::TextureFormat::RG16F
 			, colorFlags
 			);
 
@@ -844,7 +1054,8 @@ public:
 ENTRY_IMPLEMENT_MAIN(
 	  ExampleFsr
 	, "46-fsr"
-	, "AMD FidelityFX Super Resolution (FSR)\n"
+	, "AMD FidelityFX Super Resolution (FSR1 and FSR3)\n"
 	  "\n"
-	  "For an optimal FSR result high quality antialiasing for the low resolution source image and negative texture LOD bias is recommended."
+	  "FSR1 is spatial upscaler, for an optimal result high quality antialiasing for the low resolution source image and negative texture LOD bias is recommended.\n"
+	  "FSR3 is temporal upscaler, it uses jittered low resolution color, depth, and motion vectors to reconstruct high resolution image."
 	);
