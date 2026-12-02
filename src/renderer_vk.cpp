@@ -3757,7 +3757,10 @@ VK_IMPORT_DEVICE
 
 		void recycleMemory(DeviceMemoryAllocationVK _alloc)
 		{
-			m_cmd.recycleMemory(_alloc);
+			if (VK_NULL_HANDLE != _alloc.mem)
+			{
+				m_cmd.recycleMemory(_alloc);
+			}
 		}
 
 		void submitBlitBatch(BlitState& _bs, uint16_t _view);
@@ -6213,6 +6216,11 @@ VK_IMPORT_DEVICE
 			{
 				m_heapAllocated[m_memoryProperties.memoryTypes[memory->memoryTypeIndex].heapIndex] += memory->size;
 			}
+			else
+			{
+				// Output handle is undefined on failure, make sure it's never recycled.
+				*memory = DeviceMemoryAllocationVK();
+			}
 
 			return result;
 		}
@@ -8555,6 +8563,7 @@ VK_DESTROY
 			if (VK_SUCCESS != result)
 			{
 				BX_TRACE("Create texture image error: vkCreateImage failed %d: %s.", result, getName(result) );
+				m_textureImage = VK_NULL_HANDLE;
 				return result;
 			}
 
@@ -8597,6 +8606,7 @@ VK_DESTROY
 			if (VK_SUCCESS != result)
 			{
 				BX_TRACE("Create texture image error: vkCreateImage failed %d: %s.", result, getName(result) );
+				m_singleMsaaImage = VK_NULL_HANDLE;
 				return result;
 			}
 
